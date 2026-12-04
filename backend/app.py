@@ -20,6 +20,7 @@ MODEL_PATH = os.path.join(BASE_DIR, "skin_disease_mobilenetv2.keras")
 GENDER_PROTO = os.path.join(BASE_DIR, "models", "gender_deploy.prototxt")
 GENDER_MODEL = os.path.join(BASE_DIR, "models", "gender_net.caffemodel")
 IMG_SIZE = (224, 224)
+LOW_CONFIDENCE_THRESHOLD = 55.0
 
 # Mean RGB/BGR standar model GilLevi GenderNet
 GENDER_MEAN_VALUES = (78.4263377603, 87.7689143744, 114.895847746)
@@ -188,18 +189,39 @@ def encode_annotated_image(rgb_image: np.ndarray, bbox, label_text: str) -> str:
     """Menggambar bounding box (bila ada) dan mengembalikan base64 JPEG."""
     annotated = rgb_image.copy()
     if bbox is not None:
+        img_h, img_w = annotated.shape[:2]
         x, y, w, h = bbox["x"], bbox["y"], bbox["w"], bbox["h"]
-        thickness = max(2, min(annotated.shape[0], annotated.shape[1]) // 180)
+        thickness = max(2, min(img_h, img_w) // 180)
         cv2.rectangle(annotated, (x, y), (x + w, y + h), (16, 185, 129), thickness)
-        font_scale = max(0.5, min(annotated.shape[0], annotated.shape[1]) / 750.0)
+
+        font_scale = max(0.45, min(img_h, img_w) / 850.0)
+        text_thickness = max(1, thickness - 1)
+        (text_w, text_h), baseline = cv2.getTextSize(
+            label_text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, text_thickness
+        )
+        pad_x = 8
+        pad_y = 6
+        box_w = min(img_w, text_w + pad_x * 2)
+        box_h = text_h + baseline + pad_y * 2
+
+        box_x = max(0, min(x, img_w - box_w))
+        box_y = y - box_h if y - box_h >= 0 else min(max(0, y), max(0, img_h - box_h))
+
+        cv2.rectangle(
+            annotated,
+            (box_x, box_y),
+            (box_x + box_w, box_y + box_h),
+            (16, 185, 129),
+            -1,
+        )
         cv2.putText(
             annotated,
             label_text,
-            (x, max(24, y - 10)),
+            (box_x + pad_x, box_y + pad_y + text_h),
             cv2.FONT_HERSHEY_SIMPLEX,
             font_scale,
-            (16, 185, 129),
-            max(1, thickness - 1),
+            (255, 255, 255),
+            text_thickness,
             cv2.LINE_AA,
         )
 
@@ -237,10 +259,17 @@ def predict():
 
     target_crop, face_detected, bbox = detect_and_crop_face(rgb_img)
 
-    if face_detected:
+    gender_param = (request.form.get("gender") or "auto").strip().lower()
+    if gender_param in ("pria", "wanita"):
+        detected_gender = gender_param
+        gender_confidence = 100.0
+        gender_source = "manual"
+    elif face_detected:
         detected_gender, gender_confidence = detect_gender(target_crop)
+        gender_source = "auto"
     else:
         detected_gender, gender_confidence = "umum", 0.0
+        gender_source = "fallback"
 
     resized = Image.fromarray(target_crop).resize(IMG_SIZE, Image.Resampling.BILINEAR)
     # Layer Rescaling sudah tertanam di dalam model MobileNetV2, jadi rentang piksel tetap 0..255
@@ -250,6 +279,20 @@ def predict():
     pred_idx = int(np.argmax(preds))
     pred_class = CLASS_NAMES[pred_idx]
     confidence = float(preds[pred_idx]) * 100.0
+    is_low_confidence = confidence < LOW_CONFIDENCE_THRESHOLD
+
+    confidence_warning = None
+    if is_low_confidence:
+        if face_detected:
+            confidence_warning = (
+                "Keyakinan model rendah (< 55%). Coba ambil ulang foto wajah "
+                "dengan pencahayaan lebih terang dan fokus yang jelas."
+            )
+        else:
+            confidence_warning = (
+                "Wajah tidak terdeteksi dan keyakinan model rendah (< 55%). "
+                "Pastikan foto menampilkan area kulit wajah secara jelas dalam cahaya cukup."
+            )
 
     info = CLASS_INFO[pred_class]
     if detected_gender == "pria":
@@ -284,6 +327,8 @@ def predict():
             "predicted_class": pred_class,
             "display_name": info["display_name"],
             "confidence": round(confidence, 2),
+            "low_confidence": is_low_confidence,
+            "confidence_warning": confidence_warning,
             "severity": info["severity"],
             "description": info["description"],
             "care_recommendation": care_tip,
@@ -292,6 +337,7 @@ def predict():
             "gender": detected_gender,
             "gender_display": gender_display,
             "gender_confidence": gender_confidence,
+            "gender_source": gender_source,
             "face_detected": face_detected,
             "bbox": bbox,
             "annotated_image": annotated_b64,
