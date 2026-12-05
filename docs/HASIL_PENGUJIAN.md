@@ -2,9 +2,8 @@
 
 Proyek UAS Mata Kuliah **Kecerdasan Buatan** - Program Studi D3 Manajemen Informatika, Politeknik Negeri Malang PSDKU Kota Kediri.
 
-- **Anggota Kelompok**: Farhan (`[NIM Mahasiswa 1]`), Ifan (`[NIM Mahasiswa 2]`)
-- **Kelas**: MI / `[3C / 3D]`
-- **Tanggal Pengujian**: 4 Desember 2026
+- **Tim Pengembang**: Farhan, Ifan
+- **Tanggal Pengujian**: 5 Desember 2026
 - **Branch Pengembangan**: `farhanzzz`
 
 ---
@@ -80,12 +79,14 @@ Pengujian dilakukan langsung pada server Flask lokal (`http://127.0.0.1:5000`) m
 - **Koneksi Jaringan**: Terhubung via Wi-Fi lokal ke server Flask (`http://192.168.1.128:5000`).
 - **Hasil**: Aplikasi terpasang, menu **Pengaturan Server** dan **Tes Koneksi** berhasil terhubung ke endpoint `/health`, dan analisis foto wajah berjalan.
 
-### B. Status Pembaruan Kode Flutter pada Branch `farhanzzz`
-Pada [`mobile_app/lib/main.dart`](../mobile_app/lib/main.dart) dan [`mobile_app/pubspec.yaml`](../mobile_app/pubspec.yaml) telah ditambahkan:
-- Penyimpanan alamat server secara persisten via `shared_preferences`.
-- Tombol **Reset** foto dan hasil analisis.
-- Pemilih profil gender (`Otomatis`, `Pria`, `Wanita`).
-- Banner peringatan *low-confidence* dari respons backend.
-- Daftar **Riwayat Pemeriksaan Terakhir** (maksimal 10 entri, tersimpan lokal).
+### B. Status Pembaruan Aplikasi Offline TFLite pada Branch `farhanzzz`
+Model Keras telah dikonversi menjadi TensorFlow Lite (`mobile_app/assets/models/skin_disease_mobilenetv2.tflite`, **8,52 MB**, input `[1, 224, 224, 3]` `float32`, output `[1, 6]` `float32`). Uji komparasi pada sampel 6 kelas menunjukkan hasil prediksi **100% identik** antara model Keras dan TFLite dengan selisih probabilitas maksimum **`7.21e-06`**.
 
-> **Catatan Verifikasi:** Pembaruan kode Flutter pada branch `farhanzzz` telah diuji menggunakan `flutter test` (`All tests passed!`, 1 test widget) dan berhasil di-compile menjadi APK rilis (`mobile_app/build/app/outputs/flutter-apk/app-release.apk`, 47,9 MB) dengan Flutter `3.50.1` / Dart `3.14.0` menggunakan flag `--android-skip-build-dependency-validation`. Pengujian interaktif langsung pada perangkat fisik untuk UI versi baru siap dijalankan setelah APK baru ter-install di perangkat.
+Pada [`mobile_app/lib/main.dart`](../mobile_app/lib/main.dart), [`mobile_app/lib/services/skin_classifier.dart`](../mobile_app/lib/services/skin_classifier.dart), dan [`mobile_app/pubspec.yaml`](../mobile_app/pubspec.yaml) telah diimplementasikan:
+- Inferensi *on-device* (100% *offline* tanpa server) menggunakan `tflite_flutter` (`^0.12.1`) + `image` (`^4.13.1`).
+- *Auto face-cropping* dan *bounding box* langsung di perangkat menggunakan `google_mlkit_face_detection` (`^1.0.3`), dengan *fallback* ke mode *close-up*.
+- Tombol **Reset** foto dan hasil analisis.
+- Banner peringatan *low-confidence* (`< 55%`).
+- Daftar **Riwayat Pemeriksaan Terakhir** (maksimal 10 entri, tersimpan lokal via `shared_preferences`).
+
+> **Catatan Verifikasi:** Kode Flutter pada branch `farhanzzz` telah lulus `flutter test` (`All tests passed!`, 1 test widget), `flutter analyze` (0 error), dan berhasil di-compile menjadi APK rilis offline (`mobile_app/build/app/outputs/flutter-apk/app-release.apk`, **105,5 MB**) dengan Flutter `3.50.1` / Dart `3.14.0` menggunakan flag `--android-skip-build-dependency-validation`. Pengujian interaktif langsung pada perangkat fisik untuk mode offline TFLite siap dilakukan setelah APK ter-install di perangkat.

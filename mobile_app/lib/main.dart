@@ -2,9 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'services/skin_classifier.dart';
 
 void main() {
   runApp(const SkinFaceDetectorApp());
@@ -39,59 +40,47 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  static const String _defaultServerUrl = 'http://192.168.1.41:5000';
-  static const String _prefServerUrlKey = 'server_url';
   static const String _prefHistoryKey = 'scan_history';
   static const int _maxHistoryItems = 10;
 
   final ImagePicker _picker = ImagePicker();
-  String _serverUrl = _defaultServerUrl;
-  String _selectedGenderMode = 'auto';
+  final SkinClassifierService _classifier = SkinClassifierService();
 
   File? _selectedImage;
   bool _isLoading = false;
   String? _errorMessage;
-  Map<String, dynamic>? _predictionResult;
+  SkinAnalysisResult? _analysisResult;
   List<Map<String, dynamic>> _scanHistory = [];
-
-  String get _baseUrl => _serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
 
   @override
   void initState() {
     super.initState();
-    _loadSavedPreferences();
+    _loadHistory();
   }
 
-  Future<void> _loadSavedPreferences() async {
+  @override
+  void dispose() {
+    _classifier.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadHistory() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final savedUrl = prefs.getString(_prefServerUrlKey);
       final savedHistoryRaw = prefs.getString(_prefHistoryKey);
+      if (!mounted || savedHistoryRaw == null || savedHistoryRaw.isEmpty) {
+        return;
+      }
 
-      if (!mounted) return;
+      final decoded = jsonDecode(savedHistoryRaw) as List<dynamic>;
       setState(() {
-        if (savedUrl != null && savedUrl.trim().isNotEmpty) {
-          _serverUrl = savedUrl.trim();
-        }
-        if (savedHistoryRaw != null && savedHistoryRaw.isNotEmpty) {
-          final decoded = jsonDecode(savedHistoryRaw) as List<dynamic>;
-          _scanHistory = decoded
-              .whereType<Map>()
-              .map((item) => Map<String, dynamic>.from(item))
-              .toList();
-        }
+        _scanHistory = decoded
+            .whereType<Map>()
+            .map((item) => Map<String, dynamic>.from(item))
+            .toList();
       });
     } catch (_) {
       // Abaikan jika penyimpanan lokal belum siap pada environment pengujian.
-    }
-  }
-
-  Future<void> _saveServerUrl(String url) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_prefServerUrlKey, url);
-    } catch (_) {
-      // Tetap simpan di memori sesi bila SharedPreferences gagal diakses.
     }
   }
 
@@ -104,7 +93,7 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Future<void> _addHistoryEntry(Map<String, dynamic> result) async {
+  Future<void> _addHistoryEntry(SkinAnalysisResult result) async {
     final now = DateTime.now();
     final formattedTime =
         '${now.day.toString().padLeft(2, '0')}/${now.month.toString().padLeft(2, '0')} '
@@ -112,12 +101,11 @@ class _HomePageState extends State<HomePage> {
 
     final entry = <String, dynamic>{
       'timestamp': formattedTime,
-      'display_name': result['display_name'] ?? '-',
-      'confidence': (result['confidence'] as num?)?.toDouble() ?? 0.0,
-      'severity': result['severity'] ?? '-',
-      'gender_display': result['gender_display'] ?? 'Umum',
-      'face_detected': result['face_detected'] == true,
-      'low_confidence': result['low_confidence'] == true,
+      'display_name': result.displayName,
+      'confidence': double.parse(result.confidence.toStringAsFixed(2)),
+      'severity': result.severity,
+      'face_detected': result.faceDetected,
+      'low_confidence': result.lowConfidence,
     };
 
     setState(() {
@@ -136,109 +124,9 @@ class _HomePageState extends State<HomePage> {
   void _resetSelection() {
     setState(() {
       _selectedImage = null;
-      _predictionResult = null;
+      _analysisResult = null;
       _errorMessage = null;
     });
-  }
-
-  Future<void> _openServerSettingsDialog() async {
-    final controller = TextEditingController(text: _serverUrl);
-    String? testStatus;
-
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setDialogState) {
-            return AlertDialog(
-              title: const Text('Pengaturan Server AI'),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  TextField(
-                    controller: controller,
-                    keyboardType: TextInputType.url,
-                    decoration: const InputDecoration(
-                      labelText: 'Alamat Server Flask',
-                      hintText: _defaultServerUrl,
-                      border: OutlineInputBorder(),
-                    ),
-                  ),
-                  if (testStatus != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      testStatus!,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        color: testStatus!.startsWith('Terhubung')
-                            ? const Color(0xFF059669)
-                            : const Color(0xFFDC2626),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () async {
-                    final url =
-                        controller.text.trim().replaceAll(RegExp(r'/+$'), '');
-                    final uri = Uri.tryParse('$url/health');
-                    if (url.isEmpty || uri == null || !uri.hasScheme) {
-                      setDialogState(() {
-                        testStatus =
-                            'Masukkan alamat lengkap, contoh: http://192.168.1.10:5000';
-                      });
-                      return;
-                    }
-
-                    setDialogState(() {
-                      testStatus = 'Memeriksa koneksi...';
-                    });
-                    try {
-                      final res = await http
-                          .get(uri)
-                          .timeout(const Duration(seconds: 5));
-                      setDialogState(() {
-                        testStatus = res.statusCode == 200
-                            ? 'Terhubung ke server AI'
-                            : 'Server merespons (${res.statusCode})';
-                      });
-                    } catch (_) {
-                      setDialogState(() {
-                        testStatus = 'Gagal terhubung ke server.';
-                      });
-                    }
-                  },
-                  child: const Text('Tes Koneksi'),
-                ),
-                FilledButton(
-                  onPressed: () async {
-                    final cleaned = controller.text.trim();
-                    if (cleaned.isEmpty) {
-                      setDialogState(() {
-                        testStatus = 'Alamat server tidak boleh kosong.';
-                      });
-                      return;
-                    }
-                    setState(() {
-                      _serverUrl = cleaned;
-                    });
-                    await _saveServerUrl(cleaned);
-                    if (ctx.mounted) {
-                      Navigator.of(ctx).pop();
-                    }
-                  },
-                  child: const Text('Simpan'),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-    controller.dispose();
   }
 
   Future<void> _pickImage(ImageSource source) async {
@@ -253,7 +141,7 @@ class _HomePageState extends State<HomePage> {
 
       setState(() {
         _selectedImage = File(picked.path);
-        _predictionResult = null;
+        _analysisResult = null;
         _errorMessage = null;
       });
     } catch (e) {
@@ -271,47 +159,23 @@ class _HomePageState extends State<HomePage> {
       return;
     }
 
-    final uri = Uri.tryParse('$_baseUrl/predict');
-    if (_baseUrl.isEmpty || uri == null || !uri.hasScheme) {
-      setState(() {
-        _errorMessage =
-            'Alamat server belum valid. Periksa pengaturan server di pojok kanan atas.';
-      });
-      return;
-    }
-
     setState(() {
       _isLoading = true;
       _errorMessage = null;
-      _predictionResult = null;
+      _analysisResult = null;
     });
 
     try {
-      final request = http.MultipartRequest('POST', uri)
-        ..fields['gender'] = _selectedGenderMode
-        ..files.add(
-          await http.MultipartFile.fromPath('image', _selectedImage!.path),
-        );
-
-      final streamed = await request.send().timeout(const Duration(seconds: 30));
-      final response = await http.Response.fromStream(streamed);
-
-      if (response.statusCode == 200) {
-        final decoded = jsonDecode(response.body) as Map<String, dynamic>;
-        setState(() {
-          _predictionResult = decoded;
-        });
-        await _addHistoryEntry(decoded);
-      } else {
-        setState(() {
-          _errorMessage =
-              'Gagal memproses (${response.statusCode}): ${response.body}';
-        });
-      }
-    } catch (_) {
+      final result = await _classifier.analyze(_selectedImage!);
+      if (!mounted) return;
       setState(() {
-        _errorMessage =
-            'Tidak dapat menghubungi server AI. Pastikan laptop dan HP terhubung di jaringan Wi-Fi yang sama.';
+        _analysisResult = result;
+      });
+      await _addHistoryEntry(result);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorMessage = 'Gagal menganalisis foto secara lokal: $e';
       });
     } finally {
       if (mounted) {
@@ -346,13 +210,6 @@ class _HomePageState extends State<HomePage> {
         backgroundColor: const Color(0xFF0D9488),
         foregroundColor: Colors.white,
         elevation: 0,
-        actions: [
-          IconButton(
-            onPressed: _openServerSettingsDialog,
-            icon: const Icon(Icons.settings_outlined),
-            tooltip: 'Pengaturan Server',
-          ),
-        ],
       ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
@@ -383,7 +240,7 @@ class _HomePageState extends State<HomePage> {
                   : const Icon(Icons.biotech_rounded),
               label: Text(
                 _isLoading
-                    ? 'Mendeteksi Wajah & Kondisi Kulit...'
+                    ? 'Menganalisis Wajah & Kondisi Kulit...'
                     : 'Analisis Penyakit Kulit Wajah',
                 style:
                     const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
@@ -405,9 +262,9 @@ class _HomePageState extends State<HomePage> {
                 ),
               ),
             ],
-            if (_predictionResult != null) ...[
+            if (_analysisResult != null) ...[
               const SizedBox(height: 18),
-              _buildResultCard(_predictionResult!),
+              _buildResultCard(_analysisResult!),
             ],
             const SizedBox(height: 18),
             _buildHistoryCard(),
@@ -419,7 +276,7 @@ class _HomePageState extends State<HomePage> {
 
   Widget _buildImageCard() {
     final bool hasImageOrResult =
-        _selectedImage != null || _predictionResult != null;
+        _selectedImage != null || _analysisResult != null;
 
     return Card(
       elevation: 0,
@@ -455,7 +312,7 @@ class _HomePageState extends State<HomePage> {
             ),
             const SizedBox(height: 4),
             const Text(
-              'Sistem mendeteksi wajah dan kondisi kulit. Profil perawatan dapat dipilih otomatis atau manual.',
+              'Deteksi wajah dan analisis kondisi kulit berjalan langsung di perangkat (offline TFLite).',
               style: TextStyle(fontSize: 12.5, color: Color(0xFF475569)),
             ),
             const SizedBox(height: 12),
@@ -484,39 +341,6 @@ class _HomePageState extends State<HomePage> {
                       ],
                     )
                   : Image.file(_selectedImage!, fit: BoxFit.contain),
-            ),
-            const SizedBox(height: 12),
-            const Text(
-              'Profil Perawatan (Gender)',
-              style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
-            ),
-            const SizedBox(height: 8),
-            SegmentedButton<String>(
-              segments: const [
-                ButtonSegment<String>(
-                  value: 'auto',
-                  label: Text('Otomatis'),
-                  icon: Icon(Icons.auto_fix_high, size: 16),
-                ),
-                ButtonSegment<String>(
-                  value: 'pria',
-                  label: Text('Pria'),
-                  icon: Icon(Icons.male, size: 16),
-                ),
-                ButtonSegment<String>(
-                  value: 'wanita',
-                  label: Text('Wanita'),
-                  icon: Icon(Icons.female, size: 16),
-                ),
-              ],
-              selected: {_selectedGenderMode},
-              onSelectionChanged: _isLoading
-                  ? null
-                  : (selection) {
-                      setState(() {
-                        _selectedGenderMode = selection.first;
-                      });
-                    },
             ),
             const SizedBox(height: 12),
             Row(
@@ -553,34 +377,9 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _buildResultCard(Map<String, dynamic> result) {
-    final String displayName = result['display_name'] ?? '-';
-    final double confidence = (result['confidence'] as num?)?.toDouble() ?? 0.0;
-    final bool lowConfidence = result['low_confidence'] == true;
-    final String? confidenceWarning = result['confidence_warning'] as String?;
-    final String severity = result['severity'] ?? '-';
-    final String description = result['description'] ?? '-';
-    final String care = result['care_recommendation'] ?? '-';
-    final String medicalNote = result['medical_note'] ?? '-';
-    final String disclaimer = result['disclaimer'] ?? '';
-    final bool faceDetected = result['face_detected'] == true;
-    final String genderDisplay = result['gender_display'] ?? 'Umum';
-    final double genderConf =
-        (result['gender_confidence'] as num?)?.toDouble() ?? 0.0;
-    final String gender = result['gender'] ?? 'umum';
-    final String genderSource = result['gender_source'] ?? 'auto';
-    final String? annotatedB64 = result['annotated_image'] as String?;
-    final List probs = (result['probabilities'] as List?) ?? [];
-
-    final String genderChipLabel;
-    if (genderSource == 'manual') {
-      genderChipLabel = 'Profil Dipilih: $genderDisplay';
-    } else if (faceDetected && genderConf > 0) {
-      genderChipLabel =
-          'Terdeteksi: $genderDisplay (${genderConf.toStringAsFixed(1)}%)';
-    } else {
-      genderChipLabel = 'Profil: $genderDisplay';
-    }
+  Widget _buildResultCard(SkinAnalysisResult result) {
+    final String boxLabel =
+        '${result.displayName} (${result.confidence.toStringAsFixed(1)}%)';
 
     return Card(
       elevation: 0,
@@ -598,7 +397,7 @@ class _HomePageState extends State<HomePage> {
               children: [
                 Expanded(
                   child: Text(
-                    displayName,
+                    result.displayName,
                     style: const TextStyle(
                       fontSize: 20,
                       fontWeight: FontWeight.bold,
@@ -610,13 +409,14 @@ class _HomePageState extends State<HomePage> {
                   padding:
                       const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                   decoration: BoxDecoration(
-                    color: _severityColor(severity).withValues(alpha: 0.12),
+                    color: _severityColor(result.severity)
+                        .withValues(alpha: 0.12),
                     borderRadius: BorderRadius.circular(20),
                   ),
                   child: Text(
-                    severity,
+                    result.severity,
                     style: TextStyle(
-                      color: _severityColor(severity),
+                      color: _severityColor(result.severity),
                       fontWeight: FontWeight.w700,
                       fontSize: 12,
                     ),
@@ -626,13 +426,13 @@ class _HomePageState extends State<HomePage> {
             ),
             const SizedBox(height: 6),
             Text(
-              'Tingkat Keyakinan Model: ${confidence.toStringAsFixed(2)}%',
+              'Tingkat Keyakinan Model: ${result.confidence.toStringAsFixed(2)}%',
               style: const TextStyle(
                 fontWeight: FontWeight.w600,
                 color: Color(0xFF0F766E),
               ),
             ),
-            if (lowConfidence && confidenceWarning != null) ...[
+            if (result.lowConfidence && result.confidenceWarning != null) ...[
               const SizedBox(height: 10),
               Container(
                 padding: const EdgeInsets.all(10),
@@ -652,7 +452,7 @@ class _HomePageState extends State<HomePage> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        confidenceWarning,
+                        result.confidenceWarning!,
                         style: const TextStyle(
                           fontSize: 12.5,
                           color: Color(0xFF9A3412),
@@ -664,68 +464,66 @@ class _HomePageState extends State<HomePage> {
               ),
             ],
             const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: [
-                Chip(
-                  avatar: Icon(
-                    gender == 'pria'
-                        ? Icons.male
-                        : gender == 'wanita'
-                            ? Icons.female
-                            : Icons.face,
-                    size: 18,
-                    color: const Color(0xFF0D9488),
-                  ),
-                  label: Text(
-                    genderChipLabel,
-                    style: const TextStyle(fontSize: 12.5),
-                  ),
-                  visualDensity: VisualDensity.compact,
-                ),
-                Chip(
-                  avatar: Icon(
-                    faceDetected
-                        ? Icons.verified_user
-                        : Icons.center_focus_strong,
-                    size: 16,
-                    color: faceDetected
-                        ? const Color(0xFF059669)
-                        : const Color(0xFF0284C7),
-                  ),
-                  label: Text(
-                    faceDetected ? 'Bounding Box Aktif' : 'Mode Close-up',
-                    style: const TextStyle(fontSize: 12.5),
-                  ),
-                  visualDensity: VisualDensity.compact,
-                ),
-              ],
+            Chip(
+              avatar: Icon(
+                result.faceDetected
+                    ? Icons.verified_user
+                    : Icons.center_focus_strong,
+                size: 16,
+                color: result.faceDetected
+                    ? const Color(0xFF059669)
+                    : const Color(0xFF0284C7),
+              ),
+              label: Text(
+                result.faceDetected ? 'Bounding Box Aktif' : 'Mode Close-up',
+                style: const TextStyle(fontSize: 12.5),
+              ),
+              visualDensity: VisualDensity.compact,
             ),
-            if (annotatedB64 != null) ...[
-              const SizedBox(height: 12),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(10),
-                child: Image.memory(
-                  base64Decode(annotatedB64),
-                  fit: BoxFit.contain,
+            const SizedBox(height: 12),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: AspectRatio(
+                aspectRatio: result.imageWidth / result.imageHeight,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Image.memory(
+                      result.uprightImageBytes,
+                      fit: BoxFit.fill,
+                    ),
+                    if (result.bbox != null)
+                      CustomPaint(
+                        painter: _BoundingBoxPainter(
+                          bbox: result.bbox!,
+                          imageSize: Size(
+                            result.imageWidth.toDouble(),
+                            result.imageHeight.toDouble(),
+                          ),
+                          label: boxLabel,
+                        ),
+                      ),
+                  ],
                 ),
               ),
-            ],
+            ),
             const Divider(height: 24),
             const Text(
               'Penjelasan Singkat',
               style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
             ),
             const SizedBox(height: 4),
-            Text(description, style: const TextStyle(fontSize: 13.5)),
+            Text(result.description, style: const TextStyle(fontSize: 13.5)),
             const SizedBox(height: 12),
-            Text(
-              'Saran Perawatan Awal ($genderDisplay)',
-              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+            const Text(
+              'Saran Perawatan Awal',
+              style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
             ),
             const SizedBox(height: 4),
-            Text(care, style: const TextStyle(fontSize: 13.5)),
+            Text(
+              result.careRecommendation,
+              style: const TextStyle(fontSize: 13.5),
+            ),
             const SizedBox(height: 12),
             Container(
               padding: const EdgeInsets.all(10),
@@ -738,13 +536,13 @@ class _HomePageState extends State<HomePage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    medicalNote,
+                    result.medicalNote,
                     style: const TextStyle(
                         fontSize: 12.5, color: Color(0xFF92400E)),
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    disclaimer,
+                    result.disclaimer,
                     style: const TextStyle(
                       fontSize: 11.5,
                       fontStyle: FontStyle.italic,
@@ -760,8 +558,7 @@ class _HomePageState extends State<HomePage> {
               style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
             ),
             const SizedBox(height: 8),
-            ...probs.map((item) {
-              final p = (item['confidence'] as num).toDouble();
+            ...result.probabilities.map((item) {
               return Padding(
                 padding: const EdgeInsets.only(bottom: 8),
                 child: Column(
@@ -772,13 +569,13 @@ class _HomePageState extends State<HomePage> {
                       children: [
                         Expanded(
                           child: Text(
-                            item['display_name'] ?? '',
+                            item.displayName,
                             style: const TextStyle(fontSize: 12.5),
                           ),
                         ),
                         const SizedBox(width: 8),
                         Text(
-                          '${p.toStringAsFixed(1)}%',
+                          '${item.confidence.toStringAsFixed(1)}%',
                           style: const TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w600,
@@ -788,7 +585,7 @@ class _HomePageState extends State<HomePage> {
                     ),
                     const SizedBox(height: 3),
                     LinearProgressIndicator(
-                      value: (p / 100.0).clamp(0.0, 1.0),
+                      value: (item.confidence / 100.0).clamp(0.0, 1.0),
                       minHeight: 6,
                       borderRadius: BorderRadius.circular(6),
                     ),
@@ -847,7 +644,6 @@ class _HomePageState extends State<HomePage> {
                 final double conf =
                     (item['confidence'] as num?)?.toDouble() ?? 0.0;
                 final String time = item['timestamp'] ?? '-';
-                final String genderDisp = item['gender_display'] ?? 'Umum';
                 final String sev = item['severity'] ?? '-';
 
                 return Padding(
@@ -875,7 +671,7 @@ class _HomePageState extends State<HomePage> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                '$time | $genderDisp | $sev',
+                                '$time | $sev',
                                 style: const TextStyle(
                                   fontSize: 12,
                                   color: Color(0xFF475569),
@@ -902,5 +698,74 @@ class _HomePageState extends State<HomePage> {
         ),
       ),
     );
+  }
+}
+
+class _BoundingBoxPainter extends CustomPainter {
+  _BoundingBoxPainter({
+    required this.bbox,
+    required this.imageSize,
+    required this.label,
+  });
+
+  final Rect bbox;
+  final Size imageSize;
+  final String label;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final scaleX = size.width / imageSize.width;
+    final scaleY = size.height / imageSize.height;
+
+    final scaledRect = Rect.fromLTRB(
+      bbox.left * scaleX,
+      bbox.top * scaleY,
+      bbox.right * scaleX,
+      bbox.bottom * scaleY,
+    );
+
+    final borderPaint = Paint()
+      ..color = const Color(0xFF10B981)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.5;
+
+    canvas.drawRect(scaledRect, borderPaint);
+
+    final textPainter = TextPainter(
+      text: TextSpan(
+        text: label,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+      ellipsis: '...',
+    )..layout(maxWidth: size.width - 8);
+
+    const padX = 6.0;
+    const padY = 4.0;
+    final pillW = textPainter.width + padX * 2;
+    final pillH = textPainter.height + padY * 2;
+
+    final pillX = scaledRect.left.clamp(0.0, size.width - pillW);
+    final pillY = scaledRect.top - pillH >= 0
+        ? scaledRect.top - pillH
+        : scaledRect.top.clamp(0.0, size.height - pillH);
+
+    final pillRect = Rect.fromLTWH(pillX, pillY, pillW, pillH);
+    final bgPaint = Paint()..color = const Color(0xFF10B981);
+    canvas.drawRect(pillRect, bgPaint);
+
+    textPainter.paint(canvas, Offset(pillX + padX, pillY + padY));
+  }
+
+  @override
+  bool shouldRepaint(covariant _BoundingBoxPainter oldDelegate) {
+    return oldDelegate.bbox != bbox ||
+        oldDelegate.imageSize != imageSize ||
+        oldDelegate.label != label;
   }
 }
